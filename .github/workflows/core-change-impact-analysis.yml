@@ -142,61 +142,180 @@ jobs:
       RUN_ID: ${{ github.run_id }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       ACTIONS_TOKEN: ${{ github.token }}
+      AUTO_MERGE_DEV: ${{ needs.config.outputs.auto_merge_dev }}
     steps:
       - name: Open or update issues
         run: |
-          set -euo pipefail
-          # A failed request inside $(...) must fail the job, not look like an empty answer.
-          shopt -s inherit_errexit
+          node --input-type=module - <<'JS'
+          import { execFileSync } from "node:child_process";
 
-          # A newer commit on develop is checked by its own run: do not report on this one.
-          tip=$(gh api "repos/$CORE/commits/develop" -q .sha)
-          if [ "$tip" != "$SHA" ]; then
-            echo "::notice::develop moved on to $tip, not reporting on $SHA"
-            exit 0
-          fi
+          const { CORE, SHA, RUN_ID, RUN_URL, ACTIONS_TOKEN, AUTO_MERGE_DEV } = process.env;
+          const LABEL = "core-change-impact";
 
-          # Existing open issue with the label, else create. Prints the issue number.
-          upsert() { # repo title body
-            local n
-            gh label create core-change-impact -R "$1" --force >/dev/null
-            n=$(gh issue list -R "$1" -l core-change-impact --state open --json number -q '.[0].number // empty')
-            if [ -n "$n" ]; then
-              gh issue comment "$n" -R "$1" --body "$3" >/dev/null
-            else
-              n=$(gh issue create -R "$1" -l core-change-impact -t "$2" --body "$3" | grep -o '[0-9]*$')
-            fi
-            echo "$n"
+          // Show the failed request as a plain error line, not as a stack trace.
+          process.on("uncaughtException", (e) => {
+            console.log(`::error::${String(e.stderr || e.message).trim()}`);
+            process.exit(1);
+          });
+
+          // A failed request throws, so the job fails instead of reading an empty answer.
+          const gh = (args, token) =>
+            execFileSync("gh", args, {
+              encoding: "utf8",
+              env: token ? { ...process.env, GH_TOKEN: token } : process.env,
+              maxBuffer: 64 * 1024 * 1024,
+            }).trim();
+
+          // A newer commit on develop is checked by its own run: do not report on this one.
+          const tip = gh(["api", `repos/${CORE}/commits/develop`, "-q", ".sha"]);
+          if (tip !== SHA) {
+            console.log(`::notice::develop moved on to ${tip}, not reporting on ${SHA}`);
+            process.exit(0);
           }
 
-          # Only plugins whose own check script failed. A check job that failed earlier
-          # (for example at checkout) is a workflow problem, not a plugin impact.
-          jobs=$(GH_TOKEN="$ACTIONS_TOKEN" gh api "repos/$CORE/actions/runs/$RUN_ID/jobs" --paginate --jq '.jobs[]')
-          failed=$(node -e 'const jobs = require("fs").readFileSync(0, "utf8").split("\n").filter(Boolean).map(JSON.parse); console.log(jobs.filter((j) => j.name.startsWith("check ") && j.steps.some((s) => s.name === "Run the plugin script" && s.conclusion === "failure")).map((j) => j.name.slice(6)).join("\n"))' <<<"$jobs")
-          check_failures=$(node -e 'const jobs = require("fs").readFileSync(0, "utf8").split("\n").filter(Boolean).map(JSON.parse); console.log(jobs.filter((j) => j.name.startsWith("check ") && j.conclusion === "failure").length)' <<<"$jobs")
-          if [ -z "$failed" ]; then
-            echo "::error::A check job failed before running the plugin script. See the run."
-            exit 1
-          fi
+          // Plugins whose own check script failed. A check job that failed earlier
+          // (for example at checkout) is a workflow problem, not an impact of core.
+          const jobs = gh(["api", `repos/${CORE}/actions/runs/${RUN_ID}/jobs`, "--paginate", "--jq", ".jobs[]"], ACTIONS_TOKEN)
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line));
+          const checks = jobs.filter((job) => job.name.startsWith("check "));
+          const impacted = checks.filter((job) =>
+            job.steps.some((step) => step.name === "Run the plugin script" && step.conclusion === "failure"),
+          );
+          if (!impacted.length) {
+            console.log("::error::A check job failed before running the plugin script. See the run.");
+            process.exit(1);
+          }
 
-          parent=$(upsert "$CORE" "Core change affects plugins" \
-            "Core commit: $SHA"$'\n'"Run: $RUN_URL"$'\n'"\`dev\` was not updated.")
-          parent_id=$(gh api "repos/$CORE/issues/$parent" -q .id)
+          // What each kind of finding means for the plugin.
+          const IMPACT = {
+            "Shared modules": "The plugin may load its own copy of the module instead of the one from core. This can break hooks, routing or state.",
+            Manifest: "Core will not render or apply the affected component, extension or override.",
+            Script: "The check could not finish. Its result is unknown.",
+          };
+          const cell = (text) => String(text).replace(/\|/g, "\\|").replace(/\n/g, " ");
+          const short = SHA.slice(0, 7);
+          const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+          const coreCommit = `[\`${short}\`](https://github.com/${CORE}/commit/${SHA})`;
+          const compare = `[compare](https://github.com/${CORE}/compare/dev...${SHA})`;
+          const run = `[#${RUN_ID}](${RUN_URL})`;
 
-          for repo in $failed; do
-            body="Core commit: $SHA"$'\n'"Failing check: $RUN_URL"$'\n'"Core changes since \`dev\`: https://github.com/$CORE/compare/dev...$SHA"
-            n=$(upsert "$repo" "Core change affects this plugin" "$body")
-            id=$(gh api "repos/$repo/issues/$n" -q .id)
-            # Fails if the issue is already a sub-issue, which is expected on a repeat failure.
-            gh api -X POST "repos/$CORE/issues/$parent/sub_issues" -F sub_issue_id="$id" >/dev/null ||
-              echo "::warning::Could not link $repo#$n as a sub-issue (already linked, or no permission)"
-          done
+          // The findings are the error lines that the plugin script printed.
+          const findingsOf = (job) => {
+            let log = "";
+            try {
+              log = gh(["api", `repos/${CORE}/actions/jobs/${job.id}/logs`], ACTIONS_TOKEN);
+            } catch {
+              return [{ check: "Script", problem: "The details could not be read. See the run." }];
+            }
+            return log
+              .split("\n")
+              .map((line) => line.match(/##\[error\](.*)$/)?.[1]?.trim())
+              .filter((text) => text && !text.startsWith("Process completed with exit code"))
+              .map((text) => {
+                const m = text.match(/^([^:]+): (.*)$/);
+                return m ? { check: m[1], problem: m[2] } : { check: "Script", problem: text };
+              });
+          };
 
-          # Some check jobs failed for another reason than the plugin script: raise a workflow error too.
-          if [ "$check_failures" -gt "$(grep -c . <<<"$failed")" ]; then
-            echo "::error::Some check jobs failed before running the plugin script. See the run."
-            exit 1
-          fi
+          // The open issue with the label is updated. Otherwise a new one is opened.
+          const upsert = (repo, title, body) => {
+            gh(["label", "create", LABEL, "-R", repo, "--force"]);
+            const open = gh(["issue", "list", "-R", repo, "-l", LABEL, "--state", "open", "--json", "number", "-q", ".[0].number // empty"]);
+            if (open) {
+              gh(["issue", "edit", open, "-R", repo, "--title", title, "--body", body]);
+              return open;
+            }
+            const url = gh(["issue", "create", "-R", repo, "-l", LABEL, "--title", title, "--body", body]);
+            return url.match(/(\d+)$/)[1];
+          };
+
+          // One issue in each affected plugin repository.
+          const plugins = [];
+          for (const job of impacted) {
+            const repo = job.name.slice("check ".length);
+            const name = repo.split("/")[1];
+            const findings = findingsOf(job);
+            const branch = gh(["api", `repos/${repo}`, "--jq", ".default_branch"]);
+            const rows = findings.map((f) => `| ${cell(f.check)} | ${cell(f.problem)} |`);
+            const impact = [...new Set(findings.map((f) => f.check))]
+              .filter((check) => IMPACT[check])
+              .map((check) => `- **${check}:** ${IMPACT[check]}`);
+            const body = [
+              `## ${name} is incompatible with core \`develop\``,
+              "",
+              `${plural(findings.length, "problem")} found.`,
+              "",
+              "| Check | Problem |",
+              "| --- | --- |",
+              ...rows,
+              "",
+              "### Impact",
+              "",
+              ...impact,
+              "",
+              "### Context",
+              "",
+              `- Core commit: ${coreCommit}`,
+              `- Plugin branch checked: \`${branch}\``,
+              `- Core changes since \`dev\`: ${compare}`,
+              `- Run: ${run}`,
+              "",
+              "### Next step",
+              "",
+              "Update the plugin to match core. When the check passes on a later run, this issue closes automatically.",
+            ].join("\n");
+            const number = upsert(repo, `${name} is incompatible with core develop`, body);
+            plugins.push({ repo, name, number, findings });
+          }
+
+          // One parent issue in core, with a row for each affected plugin.
+          const rows = plugins.map((p) => {
+            const what = p.findings.map((f) => `${f.check}: ${cell(f.problem)}`).join("<br>");
+            return `| ${p.name} | ${p.repo}#${p.number} | ${p.findings.length} | ${what} |`;
+          });
+          const devStatus =
+            AUTO_MERGE_DEV === "true"
+              ? "`dev` was not updated because checks failed."
+              : "`dev` was not updated. The automatic merge into `dev` is off.";
+          const parentBody = [
+            `## Core \`develop\` is incompatible with ${plural(plugins.length, "plugin")}`,
+            "",
+            "| Plugin | Issue | Failed checks | What failed |",
+            "| --- | --- | --- | --- |",
+            ...rows,
+            "",
+            "### Context",
+            "",
+            `- Core commit: ${coreCommit}`,
+            `- ${devStatus}`,
+            `- Checked: ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC`,
+            `- Core changes since \`dev\`: ${compare}`,
+            `- Run: ${run}`,
+            "",
+            "### Next step",
+            "",
+            "Each plugin issue lists what to fix. This issue closes when all of them are resolved.",
+          ].join("\n");
+          const parent = upsert(CORE, `Core develop is incompatible with ${plural(plugins.length, "plugin")}`, parentBody);
+
+          // Link each plugin issue as a sub-issue of the parent.
+          for (const p of plugins) {
+            try {
+              const id = gh(["api", `repos/${p.repo}/issues/${p.number}`, "-q", ".id"]);
+              gh(["api", "-X", "POST", `repos/${CORE}/issues/${parent}/sub_issues`, "-F", `sub_issue_id=${id}`]);
+            } catch {
+              console.log(`::warning::Could not link ${p.repo}#${p.number} as a sub-issue (already linked, or no permission)`);
+            }
+          }
+
+          // Some check jobs failed for another reason than the plugin script: raise a workflow error too.
+          if (checks.filter((job) => job.conclusion === "failure").length > impacted.length) {
+            console.log("::error::Some check jobs failed before running the plugin script. See the run.");
+            process.exit(1);
+          }
+          JS
 
   # Success: merge `develop` into `dev`, notify the plugins, close open issues.
   promote:
@@ -280,8 +399,25 @@ jobs:
           CORE: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          gh label create core-change-impact-error -R "$CORE" --force >/dev/null
+          set -euo pipefail
+          shopt -s inherit_errexit
+
+          # A re-run can start this job with results of an earlier attempt. Report only
+          # when a job failed in this run, so a plugin incompatibility does not also
+          # open a workflow error.
           jobs=$(node -e 'console.log(Object.entries(JSON.parse(process.env.NEEDS)).filter(([, job]) => job.result === "failure").map(([name]) => name).join(", "))')
-          gh issue create -R "$CORE" -l core-change-impact-error \
-            -t "Core change impact analysis workflow failed" \
-            --body "Failed jobs: $jobs"$'\n'"Run: $RUN_URL"
+          if [ -z "$jobs" ]; then
+            echo "::notice::No job failed in this run, nothing to report."
+            exit 0
+          fi
+
+          gh label create core-change-impact-error -R "$CORE" --force >/dev/null
+          body="Failed jobs: $jobs"$'\n'"Run: $RUN_URL"
+          # One open error issue at a time: later errors are added as comments.
+          n=$(gh issue list -R "$CORE" -l core-change-impact-error --state open --json number -q '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" -R "$CORE" --body "$body" >/dev/null
+          else
+            gh issue create -R "$CORE" -l core-change-impact-error \
+              -t "Core change impact analysis workflow failed" --body "$body"
+          fi
