@@ -201,15 +201,18 @@ jobs:
           const compare = `[compare](https://github.com/${CORE}/compare/dev...${SHA})`;
           const run = `[#${RUN_ID}](${RUN_URL})`;
 
-          // The findings are the error lines that the plugin script printed.
+          // The findings are the error lines that the plugin script printed. The job log has
+          // colour codes, so `gh` must be told to print it, and the codes are removed here.
           const findingsOf = (job) => {
             let log = "";
             try {
-              log = gh(["api", `repos/${CORE}/actions/jobs/${job.id}/logs`], ACTIONS_TOKEN);
-            } catch {
+              log = gh(["api", `repos/${CORE}/actions/jobs/${job.id}/logs`, "--allow-escape-sequences"], ACTIONS_TOKEN);
+            } catch (e) {
+              console.log(`::warning::Could not read the log of ${job.name}: ${String(e.stderr || e.message).trim()}`);
               return [{ check: "Script", problem: "The details could not be read. See the run." }];
             }
             return log
+              .replace(/\x1b\[[0-9;]*m/g, "")
               .split("\n")
               .map((line) => line.match(/##\[error\](.*)$/)?.[1]?.trim())
               .filter((text) => text && !text.startsWith("Process completed with exit code"))
@@ -224,56 +227,74 @@ jobs:
             gh(["label", "create", LABEL, "-R", repo, "--force"]);
             const open = gh(["issue", "list", "-R", repo, "-l", LABEL, "--state", "open", "--json", "number", "-q", ".[0].number // empty"]);
             if (open) {
-              gh(["issue", "edit", open, "-R", repo, "--title", title, "--body", body]);
+              // The REST API needs only the issues permission of the token.
+              gh(["api", "-X", "PATCH", `repos/${repo}/issues/${open}`, "-f", `title=${title}`, "-f", `body=${body}`]);
               return open;
             }
             const url = gh(["issue", "create", "-R", repo, "-l", LABEL, "--title", title, "--body", body]);
             return url.match(/(\d+)$/)[1];
           };
 
-          // One issue in each affected plugin repository.
+          // What to tell the person who has to fix a failed request.
+          const hint = (reason) =>
+            /disabled issues/i.test(reason)
+              ? "Issues are turned off in this repository. Turn them on."
+              : /not accessible by personal access token/i.test(reason)
+                ? "The token has no access to this repository. Add the repository to the token."
+                : "";
+
+          // One issue in each affected plugin repository. A plugin whose issue cannot be written
+          // does not stop the others. It is reported at the end.
           const plugins = [];
+          const failures = [];
           for (const job of impacted) {
             const repo = job.name.slice("check ".length);
             const name = repo.split("/")[1];
             const findings = findingsOf(job);
-            const branch = gh(["api", `repos/${repo}`, "--jq", ".default_branch"]);
-            const rows = findings.map((f) => `| ${cell(f.check)} | ${cell(f.problem)} |`);
-            const impact = [...new Set(findings.map((f) => f.check))]
-              .filter((check) => IMPACT[check])
-              .map((check) => `- **${check}:** ${IMPACT[check]}`);
-            const body = [
-              `## ${name} is incompatible with core \`develop\``,
-              "",
-              `${plural(findings.length, "problem")} found.`,
-              "",
-              "| Check | Problem |",
-              "| --- | --- |",
-              ...rows,
-              "",
-              "### Impact",
-              "",
-              ...impact,
-              "",
-              "### Context",
-              "",
-              `- Core commit: ${coreCommit}`,
-              `- Plugin branch checked: \`${branch}\``,
-              `- Core changes since \`dev\`: ${compare}`,
-              `- Run: ${run}`,
-              "",
-              "### Next step",
-              "",
-              "Update the plugin to match core. When the check passes on a later run, this issue closes automatically.",
-            ].join("\n");
-            const number = upsert(repo, `${name} is incompatible with core develop`, body);
+            let number = null;
+            try {
+              const branch = gh(["api", `repos/${repo}`, "--jq", ".default_branch"]);
+              const rows = findings.map((f) => `| ${cell(f.check)} | ${cell(f.problem)} |`);
+              const impact = [...new Set(findings.map((f) => f.check))]
+                .filter((check) => IMPACT[check])
+                .map((check) => `- **${check}:** ${IMPACT[check]}`);
+              const body = [
+                `## ${name} is incompatible with core \`develop\``,
+                "",
+                `${plural(findings.length, "problem")} found.`,
+                "",
+                "| Check | Problem |",
+                "| --- | --- |",
+                ...rows,
+                "",
+                "### Impact",
+                "",
+                ...impact,
+                "",
+                "### Context",
+                "",
+                `- Core commit: ${coreCommit}`,
+                `- Plugin branch checked: \`${branch}\``,
+                `- Core changes since \`dev\`: ${compare}`,
+                `- Run: ${run}`,
+                "",
+                "### Next step",
+                "",
+                "Update the plugin to match core. When the check passes on a later run, this issue closes automatically.",
+              ].join("\n");
+              number = upsert(repo, `${name} is incompatible with core develop`, body);
+            } catch (e) {
+              const reason = String(e.stderr || e.message).trim();
+              failures.push(`${repo}: ${reason} ${hint(reason)}`.trim());
+            }
             plugins.push({ repo, name, number, findings });
           }
 
           // One parent issue in core, with a row for each affected plugin.
           const rows = plugins.map((p) => {
             const what = p.findings.map((f) => `${f.check}: ${cell(f.problem)}`).join("<br>");
-            return `| ${p.name} | ${p.repo}#${p.number} | ${p.findings.length} | ${what} |`;
+            const issue = p.number ? `${p.repo}#${p.number}` : "not created (see the run)";
+            return `| ${p.name} | ${issue} | ${p.findings.length} | ${what} |`;
           });
           const devStatus =
             AUTO_MERGE_DEV === "true"
@@ -301,7 +322,7 @@ jobs:
           const parent = upsert(CORE, `Core develop is incompatible with ${plural(plugins.length, "plugin")}`, parentBody);
 
           // Link each plugin issue as a sub-issue of the parent.
-          for (const p of plugins) {
+          for (const p of plugins.filter((p) => p.number)) {
             try {
               const id = gh(["api", `repos/${p.repo}/issues/${p.number}`, "-q", ".id"]);
               gh(["api", "-X", "POST", `repos/${CORE}/issues/${parent}/sub_issues`, "-F", `sub_issue_id=${id}`]);
@@ -310,11 +331,13 @@ jobs:
             }
           }
 
-          // Some check jobs failed for another reason than the plugin script: raise a workflow error too.
+          // Report what could not be written, and any check job that failed for another reason
+          // than the plugin script. Either raises a workflow error.
+          for (const failure of failures) console.log(`::error::Could not write the issue of ${failure}`);
           if (checks.filter((job) => job.conclusion === "failure").length > impacted.length) {
             console.log("::error::Some check jobs failed before running the plugin script. See the run.");
-            process.exit(1);
           }
+          if (failures.length || checks.filter((job) => job.conclusion === "failure").length > impacted.length) process.exit(1);
           JS
 
   # Success: merge `develop` into `dev`, notify the plugins, close open issues.
@@ -379,7 +402,9 @@ jobs:
           for repo in $CORE $plugin_repos; do
             numbers=$(gh issue list -R "$repo" -l core-change-impact --state open --json number -q '.[].number')
             for n in $numbers; do
-              gh issue close "$n" -R "$repo" -c "Checks passed on $SHA." >/dev/null
+              # The REST API needs only the issues permission of the token.
+              gh api -X POST "repos/$repo/issues/$n/comments" -f body="Checks passed on $SHA." >/dev/null
+              gh api -X PATCH "repos/$repo/issues/$n" -f state=closed -f state_reason=completed >/dev/null
             done
           done
 
