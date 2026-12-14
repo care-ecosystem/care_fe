@@ -49,6 +49,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Only needed if a foreign-arch stage ever gains a RUN instruction. The
+      # production stage is COPY-only today, so nothing is emulated.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -115,13 +120,23 @@ jobs:
         with:
           context: .
 
+          # Publishes one manifest list covering both architectures. The
+          # Dockerfile pins its build stage to $BUILDPLATFORM, so `npm run
+          # build` runs once on the runner and both images receive the same
+          # arch-neutral static output.
+          platforms: linux/amd64,linux/arm64
+
           push: true
+
+          # Keeps the manifest list to the two real platforms. Without this,
+          # buildx attaches provenance as extra `unknown/unknown` entries.
+          provenance: false
 
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=docker-push
+          cache-to: type=gha,mode=max,scope=docker-push,ignore-error=true
 
           build-args: |
             REACT_CARE_API_URL=http://staging.carehmis.dpdns.org
